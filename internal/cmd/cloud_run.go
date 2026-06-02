@@ -205,11 +205,20 @@ func getCloudRunLocalExecutionConfig(flags *pflag.FlagSet) (Config, error) {
 	// When running locally, we force the output to be cloud.
 	out := []string{"cloud"}
 
-	return Config{
+	conf := Config{
 		Options:         opts,
 		Out:             out,
 		Linger:          getNullBool(flags, "linger"),
 		NoUsageReport:   getNullBool(flags, "no-usage-report"),
 		NoArchiveUpload: getNullBool(flags, "no-archive-upload"),
-	}, nil
+	}
+	if flags.Lookup("features") != nil {
+		feats, err := flags.GetStringArray("features")
+		if err != nil {
+			return Config{}, err
+		}
+		conf.Features = feats
+	}
+
+	return conf, nil
 }

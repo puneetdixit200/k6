@@ -11,12 +11,14 @@ import (
 
 	"github.com/mstoykov/envconfig"
 	"github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/guregu/null.v3"
 
 	"go.k6.io/k6/v2/cmd/state"
 	"go.k6.io/k6/v2/errext"
 	"go.k6.io/k6/v2/errext/exitcodes"
+	"go.k6.io/k6/v2/internal/features"
 	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/lib/executor"
 	"go.k6.io/k6/v2/lib/fsext"
@@ -35,7 +37,14 @@ func configFlagSet() *pflag.FlagSet {
 		false,
 		"don't send anonymous usage"+"stats (https://grafana.com/docs/k6/latest/set-up/usage-collection/)",
 	)
+	registerFeaturesFlag(flags)
 	return flags
+}
+
+// registerFeaturesFlag adds the shared --features CLI surface so the run and
+// cloud commands expose feature-flag activation identically.
+func registerFeaturesFlag(flags *pflag.FlagSet) {
+	flags.StringArray("features", nil, "enable feature flags (comma-separated)")
 }
 
 // Config ...
@@ -43,6 +52,7 @@ type Config struct {
 	lib.Options
 
 	Out           []string  `json:"out" envconfig:"K6_OUT"`
+	Features      []string  `json:"features"`
 	Linger        null.Bool `json:"linger" envconfig:"K6_LINGER"`
 	NoUsageReport null.Bool `json:"noUsageReport" envconfig:"K6_NO_USAGE_REPORT"`
 	WebDashboard  null.Bool `json:"webDashboard" envconfig:"K6_WEB_DASHBOARD"`
@@ -73,6 +83,9 @@ func (c Config) Apply(cfg Config) Config {
 	if len(cfg.Out) > 0 {
 		c.Out = cfg.Out
 	}
+	if len(cfg.Features) > 0 {
+		c.Features = cfg.Features
+	}
 	if cfg.Linger.Valid {
 		c.Linger = cfg.Linger
 	}
@@ -91,14 +104,57 @@ func (c Config) Apply(cfg Config) Config {
 	return c
 }
 
-// getPartialConfig returns a Config but only parses the Options inside.
+// resolveFeatureFlags resolves the feature flag activation set from the three
+// configuration surfaces (CLI, env, JSON config) using winner-takes-all
+// precedence, bootstraps the registry, and reports the activation set to usage
+// telemetry. The resolved registry is stored on the test's pre-init state so
+// the engine and outputs can read flag fields and emit metric tags.
+func resolveFeatureFlags(gs *state.GlobalState, cmd *cobra.Command, cliConfig Config) (*features.Registry, error) {
+	cliSupplied := false
+	if cmd.Flags().Lookup("features") != nil {
+		cliSupplied = cmd.Flags().Changed("features")
+	}
+	cli := features.SurfaceInput{Values: cliConfig.Features, Supplied: cliSupplied}
+
+	// The JSON config surface is read directly from disk so an explicit
+	// "features" key wins over lower-priority surfaces. Presence of the key is
+	// what marks the surface supplied, so an explicit empty array clears
+	// inherited activation. A missing config file is not an error here.
+	jsonSurface := readJSONFeatureSurface(gs)
+
+	reg, err := features.Init(gs.Logger, cli, jsonSurface, gs.Env)
+	if err != nil {
+		return nil, fmt.Errorf("initializing feature flags: %w", err)
+	}
+
+	for _, name := range reg.ActivationSet() {
+		if err := gs.Usage.Strings("features", name); err != nil {
+			gs.Logger.WithError(err).Debugf("reporting feature usage for %q", name)
+		}
+	}
+
+	return reg, nil
+}
+
+// getPartialConfig returns a Config but only parses the Options and the
+// feature-flag CLI surface inside. The features flag is read only when present,
+// so callers without it (e.g. archive) are unaffected.
 func getPartialConfig(flags *pflag.FlagSet) (Config, error) {
 	opts, err := getOptions(flags)
 	if err != nil {
 		return Config{}, err
 	}
 
-	return Config{Options: opts}, nil
+	conf := Config{Options: opts}
+	if flags.Lookup("features") != nil {
+		feats, err := flags.GetStringArray("features")
+		if err != nil {
+			return Config{}, err
+		}
+		conf.Features = feats
+	}
+
+	return conf, nil
 }
 
 // Gets configuration from CLI flags.
@@ -111,9 +167,14 @@ func getConfig(flags *pflag.FlagSet) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	feats, err := flags.GetStringArray("features")
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Options:       opts,
 		Out:           out,
+		Features:      feats,
 		Linger:        getNullBool(flags, "linger"),
 		NoUsageReport: getNullBool(flags, "no-usage-report"),
 
@@ -149,6 +210,31 @@ func readDiskConfig(gs *state.GlobalState) (Config, error) {
 		return Config{}, fmt.Errorf("couldn't parse the configuration from %q: %w", gs.Flags.ConfigFilePath, err)
 	}
 	return conf, nil
+}
+
+// readJSONFeatureSurface reads the on-disk JSON config and reports the feature
+// flag surface. The surface is supplied if and only if the config object
+// contains a "features" key, regardless of whether its value is empty, so an
+// explicit `"features": []` can clear activation inherited from env or aliases.
+func readJSONFeatureSurface(gs *state.GlobalState) features.SurfaceInput {
+	if _, err := gs.FS.Stat(gs.Flags.ConfigFilePath); err != nil {
+		return features.SurfaceInput{}
+	}
+	data, err := fsext.ReadFile(gs.FS, gs.Flags.ConfigFilePath)
+	if err != nil {
+		return features.SurfaceInput{}
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return features.SurfaceInput{}
+	}
+	rawFeatures, ok := raw["features"]
+	if !ok {
+		return features.SurfaceInput{}
+	}
+	var values []string
+	_ = json.Unmarshal(rawFeatures, &values)
+	return features.SurfaceInput{Values: values, Supplied: true}
 }
 
 // writeDiskConfig serializes the configuration to a JSON file and writes it in the supplied
